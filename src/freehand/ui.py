@@ -60,6 +60,7 @@ COMMAND_GROUPS = [
         "/export": "save this session as a web page (or Markdown: /export notes.md)",
     }),
     ("Session", {
+        "/goal": "work autonomously on a goal (/goal stop stops it; /goal status shows it)",
         "/new": "start a new session in this directory",
         "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
         "/rename": "give this session a title",
@@ -83,6 +84,14 @@ COMMAND_GROUPS = [
     }),
 ]
 COMMANDS = {name: about for _, group in COMMAND_GROUPS for name, about in group.items()}
+GOAL_COMPLETE = "[GOAL_COMPLETE]"
+GOAL_BLOCKED = "[GOAL_BLOCKED]"
+GOAL_INSTRUCTIONS = (
+    "Work autonomously until the goal is complete. Do not stop after a progress report or a partial result. "
+    f"When the goal is fully complete and verified, put {GOAL_COMPLETE} on the first line, followed by a concise "
+    f"final summary. If missing information or permissions block the goal, put {GOAL_BLOCKED} on the first line, "
+    "followed by exactly what you need from the user."
+)
 NEEDS_ARG = {"/rename"}
 SCROLLBACK_LINES = 5000                   # of the conversation, written to the terminal on leaving the full screen
 # the words other coding agents use for these, so that habit does not end in "no command"; not in the menu
@@ -1272,7 +1281,7 @@ class Interactive:
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
 
     BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
-               "/mouse"}
+               "/mouse", "/goal"}
 
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
@@ -1310,6 +1319,8 @@ class Interactive:
         self.turn_t0 = 0.0
         self.queued: list[str] = []
         self.queue_lock = threading.RLock()
+        self.goal: str | None = None
+        self.last_summary = ""
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
         self.images: dict[int, tuple[str, bytes]] = {}
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
@@ -1510,6 +1521,8 @@ class Interactive:
 
     def interrupt(self) -> None:
         if self.busy:
+            with self.queue_lock:
+                self.goal = None
             self.stopping = True
             self.refresh()
             self.agent.cancel()
@@ -1865,6 +1878,7 @@ class Interactive:
                 self.sent_as[text] = model_text
                 self.agent.queue_message(model_text)
                 return None
+            self.goal = None
         self.renderer.user(stripped, labels)
         for note in problems:
             self.renderer.info(Text(note, style="warn"))
@@ -1929,6 +1943,9 @@ class Interactive:
                 for c in commands}
         return {**COMMANDS, **mine}
 
+    def goal_prompt(self, goal: str) -> str:
+        return f"Goal: {goal}\n\n{GOAL_INSTRUCTIONS}"
+
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
@@ -1941,18 +1958,31 @@ class Interactive:
                 message: str | None = text
                 attached = images or []
                 while message:
-                    if not self.send(message, attached):
+                    completed = self.send(message, attached)
+                    if not completed:
                         break
                     attached = []
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
                         if leftovers:
                             self.queued.clear()
-                    message = "\n\n".join(leftovers) if leftovers else None
-                    if message:
+                        reply_lines = self.last_summary.strip().splitlines()
+                        goal_finished = bool(reply_lines) and reply_lines[0] in (GOAL_COMPLETE, GOAL_BLOCKED)
+                        if goal_finished:
+                            self.goal = None
+                        continuing = self.goal is not None and not self.stopping and not goal_finished
+                        goal = self.goal
+                    if leftovers:
+                        message = "\n\n".join(leftovers)
+                    elif continuing:
+                        message = self.goal_prompt(goal)
+                    else:
+                        message = None
+                    if message and leftovers:
                         self.renderer.user(message)
             finally:
                 with self.queue_lock:
+                    self.goal = None
                     self.return_pending()
                     self.stopping = False
                     self.renderer.close_line()
@@ -2063,6 +2093,7 @@ class Interactive:
 
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            self.last_summary = summary
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             self._said = ""
@@ -2441,7 +2472,34 @@ class Interactive:
         arg = arg.strip()
         if cmd == "/quit":
             return "quit"
-        if cmd == "/undo":
+        if cmd == "/goal":
+            with self.queue_lock:
+                active = self.goal
+            if arg == "stop":
+                with self.queue_lock:
+                    self.goal = None
+                if active and self.busy:
+                    self.stopping = True
+                    self.refresh()
+                    self.agent.cancel()
+                self.say("Goal stopped." if active else "No active goal.", "dim")
+            elif arg == "status" or not arg and active:
+                self.say(f"Active goal: {active}" if active else "No active goal.", "dim")
+            elif not arg:
+                self.say("Usage: /goal <task>, /goal status, /goal stop", "dim")
+            elif self.busy:
+                message = "Stop the current goal before starting another." if active else \
+                    "Wait for the current turn to finish before starting a goal."
+                self.say(message, "err")
+            elif session.credentials_problem(self.agent.cfg):
+                self.prefill = text
+                if self.login():
+                    self.say("Your message is back in the input: Enter sends it.", "dim")
+            else:
+                with self.queue_lock:
+                    self.goal = arg
+                self.start_turn(self.goal_prompt(arg))
+        elif cmd == "/undo":
             self.undo()
         elif cmd == "/help":
             self.help()
