@@ -3,11 +3,14 @@
 #
 #   curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 #
-# Freehand is built from its source on GitHub; it is not published on PyPI yet. FREEHAND_INSTALL_SPEC picks something
-# else to install, for example a local checkout. Run it again, or `freehand update`, to upgrade.
 set -eu
 
-spec="${FREEHAND_INSTALL_SPEC:-git+https://github.com/microsoft/FreeHand}"
+if [ -z "${FREEHAND_INSTALL_SPEC+x}" ] && [ -f "$0" ] &&
+    [ -f "$(dirname -- "$0")/pyproject.toml" ]; then
+    spec="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+else
+    spec="${FREEHAND_INSTALL_SPEC:-git+https://github.com/microsoft/FreeHand}"
+fi
 caller_path="$PATH"     # the PATH of the shell that ran this, which is where `freehand` is typed next
 
 if ! command -v uv >/dev/null 2>&1; then
