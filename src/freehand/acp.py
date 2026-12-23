@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session
+from freehand import __version__, acp_mcp, connections, control, mcp, session
 from freehand.runtime import osutil
 from freehand.runtime.agent import image_part
 
@@ -88,6 +88,7 @@ class Conversation:
     def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
         self.ctl, self.broker, self.write = ctl, broker, write
         self.lock = threading.RLock()
+        self.operation_lock = threading.Lock()
         self.active = False
         self.cancelled = False
         self.cancel_done = threading.Event()
@@ -97,7 +98,46 @@ class Conversation:
         self.tool: str | None = None
         self.output = ""
         self.finished: threading.Thread | None = None
+        agent = getattr(ctl, "agent", None)
+        current = agent.cfg.get("model") if agent else None
+        offered = connections.saved_models(agent.cfg) if agent else None
+        offered = offered or []
+        self.models = list(dict.fromkeys(offered + ([current] if isinstance(current, str) and current else [])))
         ctl.listeners.append(self.event)
+
+    def config_options(self) -> list[dict[str, Any]]:
+        current = self.ctl.agent.cfg.get("model")
+        return [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": current,
+                 "options": [{"value": model, "name": model} for model in self.models]}]
+
+    def model_state(self) -> dict[str, Any]:
+        current = self.ctl.agent.cfg.get("model")
+        if not isinstance(current, str) or not current:
+            return {}
+        return {"models": {"currentModelId": current,
+                           "availableModels": [{"modelId": model, "name": model} for model in self.models]},
+                "configOptions": self.config_options()}
+
+    def set_model(self, model: str, *, select: bool = False) -> None:
+        if not model:
+            raise RpcError(-32602, "modelId must be a nonblank string.")
+        if len(model) > 1000 or any(ord(char) < 32 or ord(char) == 127 for char in model):
+            raise RpcError(-32602, "modelId must be one line of at most 1000 characters.")
+        if select and model not in self.models:
+            raise RpcError(-32602, "value must name an advertised model.")
+        # A prompt must not pass its idle check and start while a switch is being applied.
+        with self.operation_lock:
+            with self.lock:
+                if self.active:
+                    raise RpcError(-32000, "Wait for the current prompt to finish before changing the model.")
+            changed = model != self.ctl.agent.cfg.get("model")
+            if changed:
+                self.ctl.set_session_model(model)
+                if model not in self.models:
+                    self.models.append(model)
+                if not select:
+                    self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
+            return changed
 
     def update(self, **update: Any) -> None:
         self.write({"jsonrpc": "2.0", "method": "session/update",
@@ -147,17 +187,18 @@ class Conversation:
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
         text, images = content(blocks)
-        with self.lock:
-            if self.active:
-                raise RpcError(-32000, "A prompt is already running in this session.")
-            if session.credentials_problem(self.ctl.agent.cfg):
-                raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
-            self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
-        try:
-            self.ctl.send(text, images)
-        except Exception:
-            self.active = False
-            raise
+        with self.operation_lock:
+            with self.lock:
+                if self.active:
+                    raise RpcError(-32000, "A prompt is already running in this session.")
+                if session.credentials_problem(self.ctl.agent.cfg):
+                    raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
+                self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
+            try:
+                self.ctl.send(text, images)
+            except Exception:
+                self.active = False
+                raise
 
         def wait() -> None:
             self.ctl.worker.join()
@@ -300,7 +341,7 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel"):
+        if method not in ("session/prompt", "session/cancel", "session/set_model", "session/set_config_option"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -308,6 +349,13 @@ class Server:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
         if method == "session/cancel":
             conv.cancel()
+        elif method == "session/set_model":
+            conv.set_model(string(params, "modelId").strip())
+        elif method == "session/set_config_option":
+            if string(params, "configId") != "model" or params.get("type", "select") != "select":
+                raise RpcError(-32602, "Only the model select config option is supported.")
+            conv.set_model(string(params, "value").strip(), select=True)
+            return {"configOptions": conv.model_state().get("configOptions", [])}
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
         return {}
@@ -362,7 +410,9 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        result = {"sessionId": directory.name} if not load else {}
+        result.update(conv.model_state())
+        return result
 
     def close(self) -> None:
         for conv in self.sessions.values():

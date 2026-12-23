@@ -23,9 +23,9 @@ Set defaults through Freehand's normal configuration, or put per-process overrid
 freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model acp
 ```
 
-Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. ACP model/mode
-selectors are not exposed in this version. Clients launched outside a terminal may have a different `PATH` and
-environment; use an absolute executable path and arrange for any required API-key environment variable to be
+Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. The ACP model
+selector is supported; mode selectors are not exposed. Clients launched outside a terminal may have a different
+`PATH` and environment; use an absolute executable path and arrange for any required API-key environment variable to be
 inherited. Do not put keys in command-line arguments.
 
 ### Zed
@@ -71,6 +71,18 @@ only the ones you intend to use. See the
 These snippets follow the clients' documented format; see **Verification** below for what
 has actually been tested.
 
+### Paseo
+
+Set the FreeHand provider command to the absolute `freehand` executable with argument `acp`, as above. Paseo 0.22.3
+supports both model-discovery responses FreeHand returns. Its `additionalModels` setting is only a static fallback;
+it does not need to duplicate the FreeHand connection's saved model list.
+
+In FreeHand's browser interface, open **Models → your connection → Model list**, tick the models to offer,
+and choose **Save list**. ACP reads only this saved list: it does not contact the provider to discover models
+while serving the stdio protocol. The current model is always included. If no list is saved, the selector
+contains only the current model. Restart the ACP session after changing the saved list; existing open sessions retain
+their original choices.
+
 ### Browser and other hosts
 
 A host such as Chrome ACP or OpenBot can launch the same command and supply its tools through `mcpServers` in
@@ -89,6 +101,13 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- Model selection: `session/new` and `session/load` return `models` (`currentModelId` and `availableModels`) and a
+  stable `configOptions` select with `id: "model"` and `category: "model"`. Clients can call either `session/set_model`
+  with `modelId`, or `session/set_config_option` with `configId: "model"` and an advertised `value`. The stable call
+  returns the complete refreshed `configOptions`; a direct set emits one `config_option_update`. Selection applies to
+  that session only and is saved for a later load. It does not change other sessions, pending settings, or the default
+  for new sessions. Changes are accepted only between turns: an active prompt or an externally locked session is
+  rejected, never queued. If the current model is missing, optional model metadata is omitted.
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
@@ -158,9 +177,11 @@ uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.
 ```
 
 This exercises initialization, a prompt, tool updates, actual long-command cancellation, process restart, history
-load and another prompt. It does not skip cancellation and is not ACP certification.
+load and another prompt. It does not skip cancellation and is not ACP certification. The model selectors were checked
+separately with offline subprocess peers, not through the SDK smoke test.
 
-The initial implementation was verified locally on macOS with these tests and the SDK check. **Interactive Zed,
+The initial implementation was verified locally on macOS with these tests and the SDK check. **Interactive Paseo, Zed,
 JetBrains, Chrome ACP/OpenBot and WSL acceptance remain unverified.** Before claiming a particular client works, use
-a clean temporary `FREEHAND_HOME` and demo project to check new → edit → running output → stop → load → continue,
-plus an actual host-injected tool call where supported. Never capture screenshots from a personal Freehand home.
+a clean temporary `FREEHAND_HOME` and demo project to check new → edit → running output → stop → load →
+continue, plus an actual host-injected tool call where supported. Never capture screenshots from a personal
+FreeHand home.

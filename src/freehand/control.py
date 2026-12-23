@@ -1303,6 +1303,25 @@ class Controller:
             if self.busy:
                 self.pending[key] = value
                 return
+        self._apply_session_setting(key, value)
+        if key in ("model", "reasoning_effort"):
+            session.save_session_setting(self.agent.cfg, key, value)
+        else:
+            session.save_setting(key, value)
+
+    def set_session_model(self, model: str) -> None:
+        """Change only this session between turns, without queueing a switch or changing the new-session default."""
+        with self.lock:
+            if self.busy:
+                raise ControlError("Wait for the current turn to finish before changing the model.")
+            try:
+                with self.agent._session_lock():
+                    self.agent.sync()
+                    self._apply_session_setting("model", model)
+            except SessionBusy:
+                raise ControlError("Another Freehand process is using this session.") from None
+
+    def _apply_session_setting(self, key: str, value: Any) -> None:
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
@@ -1322,7 +1341,3 @@ class Controller:
         if key == "progress_updates":
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled
-        if key in ("model", "reasoning_effort"):
-            session.save_session_setting(self.agent.cfg, key, value)
-        else:
-            session.save_setting(key, value)
