@@ -141,45 +141,112 @@ def test_install_sh_says_how_to_reach_freehand_when_its_directory_is_not_on_path
     import os
     import subprocess
     fake = tmp_path / "fake-bin"
-    tools = tmp_path / "tools-bin"
     fake.mkdir()
-    tools.mkdir()
+    home = tmp_path / "home"
+    tools = home / ".local" / "bin"
+    tools.mkdir(parents=True)
     (tools / "env").write_text("export PATH=...\n")
     uv = fake / "uv"
-    uv.write_text(f'#!/bin/sh\n[ "$1 $2" = "tool dir" ] && echo "{tools}"\nexit 0\n')
+    uv.write_text('#!/bin/sh\nexit 0\n')
     uv.chmod(0o755)
     script = Path(__file__).resolve().parents[1] / "install.sh"
-    run = lambda path: subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True,
-                                      env={**os.environ, "PATH": path}).stdout
+    env = {**os.environ, "HOME": str(home), "FREEHAND_INSTALL_SPEC": "git+https://example.invalid/FreeHand"}
+    run = lambda path: subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True, check=True,
+                                      env={**env, "PATH": path}).stdout
     told = run(f"{fake}:/usr/bin:/bin")
     assert f'. "{tools}/env"' in told and "not on this shell's PATH yet" in told
     assert "not on" not in run(f"{fake}:{tools}:/usr/bin:/bin")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="install.sh is for macOS and Linux; Windows has install.ps1")
-def test_install_sh_builds_from_the_checkout_or_github_source_unless_told_otherwise(tmp_path):
+def test_install_sh_links_a_checkout_into_local_bin(tmp_path):
+    import os
+    import subprocess
+    fake = tmp_path / "fake-bin"
+    fake.mkdir()
+    log = tmp_path / "uv-args"
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "pyproject.toml").write_text("")
+    script = Path(__file__).resolve().parents[1] / "install.sh"
+    checkout_script = checkout / "install.sh"
+    checkout_script.write_text(script.read_text())
+    fake_launcher = tmp_path / "fake-launcher"
+    fake_launcher.write_text("#!/bin/sh\necho fake-freehand\n")
+    fake_launcher.chmod(0o755)
+    uv = fake / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$@\" >> \"{log}\"\n"
+        "if [ \"$1\" = sync ]; then\n"
+        "  mkdir -p \"$FAKE_CHECKOUT/.venv/bin\"\n"
+        "  cp \"$FAKE_LAUNCHER\" \"$FAKE_CHECKOUT/.venv/bin/freehand\"\n"
+        "fi\n"
+    )
+    uv.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "FREEHAND_INSTALL_SPEC"}
+    home = tmp_path / "home"
+    run_env = {**env, "HOME": str(home), "PATH": f"{fake}:/usr/bin:/bin",
+               "FAKE_CHECKOUT": str(checkout), "FAKE_LAUNCHER": str(fake_launcher)}
+    for _ in range(2):
+        subprocess.run(["/bin/sh", str(checkout_script)], capture_output=True, text=True, check=True,
+                       cwd=tmp_path, env=run_env)
+    expected = f"sync --project {checkout} --python 3.12 --locked --no-dev --inexact"
+    assert log.read_text().splitlines() == [expected, expected]
+    installed = home / ".local" / "bin" / "freehand"
+    assert installed.is_symlink() and installed.resolve() == checkout / ".venv" / "bin" / "freehand"
+    started = subprocess.run([str(installed)], capture_output=True, text=True, check=True)
+    assert started.stdout.strip() == "fake-freehand"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="install.sh is for macOS and Linux; Windows has install.ps1")
+def test_install_sh_does_not_replace_an_existing_local_bin_launcher(tmp_path):
+    import os
+    import subprocess
+    fake = tmp_path / "fake-bin"
+    fake.mkdir()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "pyproject.toml").write_text("")
+    (checkout / "install.sh").write_text((Path(__file__).resolve().parents[1] / "install.sh").read_text())
+    uv = fake / "uv"
+    uv.write_text("#!/bin/sh\nexit 0\n")
+    uv.chmod(0o755)
+    home = tmp_path / "home"
+    installed = home / ".local" / "bin" / "freehand"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("keep me\n")
+    env = {**os.environ, "HOME": str(home), "PATH": f"{fake}:/usr/bin:/bin"}
+    env.pop("FREEHAND_INSTALL_SPEC", None)
+    result = subprocess.run(["/bin/sh", str(checkout / "install.sh")], capture_output=True, text=True, env=env)
+    assert result.returncode != 0 and "already exists and is not a symlink" in result.stderr
+    assert installed.read_text() == "keep me\n" and not installed.is_symlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="install.sh is for macOS and Linux; Windows has install.ps1")
+def test_install_sh_uses_github_or_an_explicit_source_outside_a_checkout(tmp_path):
     import os
     import subprocess
     fake = tmp_path / "fake-bin"
     fake.mkdir()
     log = tmp_path / "uv-args"
     uv = fake / "uv"
-    uv.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n[ "$1 $2" = "tool dir" ] && echo "{tmp_path}"\nexit 0\n')
+    uv.write_text(f'#!/bin/sh\necho "${{UV_TOOL_BIN_DIR-}} $*" >> "{log}"\n')
     uv.chmod(0o755)
     script = Path(__file__).resolve().parents[1] / "install.sh"
     env = {k: v for k, v in os.environ.items() if k != "FREEHAND_INSTALL_SPEC"}
-    run_env = {**env, "PATH": f"{fake}:/usr/bin:/bin"}
-    run = lambda **extra: subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True, check=True,
-                                         cwd=tmp_path, env={**run_env, **extra})
-    run()
-    assert f"tool install --upgrade --python 3.12 {script.parent}" in log.read_text()
-    log.unlink()
+    home = tmp_path / "home"
+    bin_dir = home / ".local" / "bin"
+    run_env = {**env, "HOME": str(home), "PATH": f"{fake}:/usr/bin:/bin"}
     subprocess.run(f"cat {shlex.quote(str(script))} | /bin/sh", shell=True, capture_output=True, text=True, check=True,
                    cwd=tmp_path, env=run_env)
-    assert "tool install --upgrade --python 3.12 git+https://github.com/microsoft/FreeHand" in log.read_text()
+    expected = f"{bin_dir} tool install --upgrade --python 3.12 git+https://github.com/microsoft/FreeHand"
+    assert expected in log.read_text()
     log.unlink()
-    run(FREEHAND_INSTALL_SPEC=str(tmp_path / "checkout"))
-    assert f"tool install --upgrade --python 3.12 {tmp_path / 'checkout'}" in log.read_text()
+    spec = str(tmp_path / "elsewhere")
+    subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True, check=True,
+                   cwd=tmp_path, env={**run_env, "FREEHAND_INSTALL_SPEC": spec})
+    assert f"{bin_dir} tool install --upgrade --python 3.12 {spec}" in log.read_text()
 
 
 def test_powershell_install_adds_tool_bin_to_this_session_only():

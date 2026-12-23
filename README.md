@@ -79,9 +79,11 @@ pip install freehand-ai
 
 See the [Windows guide](docs/windows.md) for updates and limitations.
 
-On macOS and Linux, the script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own
-Python 3.12. With uv, use `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
-`freehand update` upgrades a uv installation there. To work on Freehand itself, see [Development](#development).
+On macOS and Linux, the script installs [uv](https://docs.astral.sh/uv/) if it is missing and puts `freehand` in
+`~/.local/bin`. Run from a checkout, it refreshes that checkout's `.venv` with Python 3.12 and links the launcher
+there, so `git pull` updates the code. The curl command installs an isolated uv tool instead. With uv, use
+`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`. `freehand update` upgrades an isolated uv
+installation; a checkout installation uses `git pull`. To work on Freehand itself, see [Development](#development).
 
 ## Quick start
 
